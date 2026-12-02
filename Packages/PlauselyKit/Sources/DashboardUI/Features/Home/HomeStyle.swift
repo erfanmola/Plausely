@@ -21,6 +21,13 @@ enum HomeStyle {
     }
 
     static var barFill: Color { .accentColor.opacity(0.15) }
+    static var totalBarFill: Color {
+#if os(iOS)
+        Color(.secondarySystemFill)
+#else
+        Color.secondary.opacity(0.14)
+#endif
+    }
     static var corner: CGFloat { 22 }
 }
 

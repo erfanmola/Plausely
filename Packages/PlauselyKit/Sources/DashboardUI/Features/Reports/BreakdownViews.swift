@@ -701,8 +701,81 @@ struct RowGlyph: View {
 }
 
 
-/// Compact embed: top rows plus a Show-all link. Drives the shared model from
-/// the effective query; the full report destination reuses the same model.
+/// Section total and proportional bar scale for one breakdown summary.
+/// Uses server `percentage` values when available so paginated or partially
+/// classified families (sources, pages, devices, etc.) still reflect the full
+/// population denominator; falls back to summing complete non-percentage lists
+/// (e.g. goal conversions), or omits the total when no whole can be derived.
+public struct BreakdownSummaryScale: Equatable, Sendable {
+    public let total: Double?
+    public let ceiling: Double
+
+    public init(total: Double?, ceiling: Double) {
+        self.total = total
+        self.ceiling = ceiling
+    }
+
+    public static func compute(
+        rows: [BreakdownRow],
+        primary: MetricID?,
+        hasMore: Bool
+    ) -> BreakdownSummaryScale {
+        guard let primary else { return BreakdownSummaryScale(total: nil, ceiling: 0) }
+        let values: [(row: BreakdownRow, value: Double)] = rows.compactMap { row in
+            guard let value = row.metrics[primary].flatMap(SeriesPoints.plotDouble), value >= 0 else { return nil }
+            return (row, value)
+        }
+        let maxValue = values.map(\.value).max() ?? 0
+        guard maxValue > 0 else { return BreakdownSummaryScale(total: nil, ceiling: 0) }
+        guard MetricID.descriptor(for: primary).unit == .count else {
+            return BreakdownSummaryScale(total: nil, ceiling: maxValue)
+        }
+
+        let paired: [(value: Double, percentage: Double)] = values.compactMap { item in
+            guard item.value > 0,
+                  let pct = item.row.metrics[.percentage].flatMap(SeriesPoints.plotDouble),
+                  pct > 0
+            else { return nil }
+            return (item.value, pct)
+        }
+
+        if !paired.isEmpty {
+            let sumValues = paired.reduce(0) { $0 + $1.value }
+            let sumPercentages = paired.reduce(0) { $0 + $1.percentage }
+            let tolerance = Swift.max(0.05, Double(paired.count) * 0.01)
+            let total: Double
+            if !hasMore && abs(sumPercentages - 100.0) <= tolerance {
+                let fullSum = values.reduce(0) { $0 + $1.value }
+                total = Swift.max(fullSum, maxValue)
+            } else {
+                let estimated = (sumValues / (sumPercentages / 100.0)).rounded()
+                total = Swift.max(estimated, maxValue)
+            }
+            return BreakdownSummaryScale(total: total, ceiling: total)
+        }
+
+        if !hasMore {
+            let fullSum = values.reduce(0) { $0 + $1.value }
+            if fullSum > 0 {
+                return BreakdownSummaryScale(total: fullSum, ceiling: fullSum)
+            }
+        }
+
+        return BreakdownSummaryScale(total: nil, ceiling: maxValue)
+    }
+
+    public func fraction(for row: BreakdownRow, primary: MetricID?) -> Double {
+        guard ceiling > 0,
+              let primary,
+              let value = row.metrics[primary].flatMap(SeriesPoints.plotDouble)
+        else { return 0 }
+        return Swift.max(0, Swift.min(1, value / ceiling))
+    }
+}
+
+/// Compact embed: optional total indicator, top rows, plus a Show-all link.
+/// Drives the shared model from the effective query; the full report
+/// destination reuses the same model.
 public struct BreakdownSummaryView: View {
     @Bindable private var model: BreakdownModel
     private let query: DashboardQuery?
@@ -727,23 +800,6 @@ public struct BreakdownSummaryView: View {
         self.previewCount = previewCount
         self.childFactory = childFactory
         self.onFilter = onFilter
-    }
-
-    /// Top primary-column value across loaded rows: bar widths are shares
-    /// of it. Zero/unknown data yields an empty max and zero fractions.
-    private var maxPrimaryValue: Double {
-        guard let primary = model.definition.columns.first else { return 0 }
-        return model.rows.compactMap { row in
-            row.metrics[primary].flatMap(SeriesPoints.plotDouble)
-        }.max() ?? 0
-    }
-
-    private func barFraction(_ row: BreakdownRow, ceiling: Double) -> Double {
-        guard ceiling > 0,
-              let primary = model.definition.columns.first,
-              let value = row.metrics[primary].flatMap(SeriesPoints.plotDouble)
-        else { return 0 }
-        return Swift.max(0, Swift.min(1, value / ceiling))
     }
 
     public var body: some View {
@@ -776,16 +832,52 @@ public struct BreakdownSummaryView: View {
                     )
                     .accessibilityIdentifier("\(prefix)-summary-empty")
                 } else {
-                    ForEach(Array(model.rows.prefix(previewCount).enumerated()), id: \.offset) { index, row in                    // Full-width proportional bar (dashboard style): width
-                    // encodes share of the top row, name rides inside,
-                    // exact value stays right-aligned text.
-                    let fraction = barFraction(row, ceiling: maxPrimaryValue)
+                    let primary = model.definition.columns.first
+                    let scale = BreakdownSummaryScale.compute(
+                        rows: model.rows,
+                        primary: primary,
+                        hasMore: model.hasMore
+                    )
+                    if let total = scale.total, let primary {
+                        let totalValue: MetricValue = .count(Int64(total.rounded()))
+                        ZStack(alignment: .leading) {
+                            Capsule(style: .continuous)
+                                .fill(HomeStyle.totalBarFill)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 46)
+                                .accessibilityHidden(true)
+                            HStack(spacing: 8) {
+                                Image(systemName: "sum")
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 24, height: 24, alignment: .center)
+                                    .accessibilityHidden(true)
+                                Text("Total \(model.definition.title.lowercased())")
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                Spacer(minLength: 8)
+                                Text(formatter.string(for: totalValue, as: primary))
+                                    .fontWeight(.semibold)
+                                    .foregroundStyle(.secondary)
+                                    .monospacedDigit()
+                                    .contentTransition(.numericText())
+                                    .animation(.snappy, value: totalValue)
+                            }
+                            .padding(.horizontal, 14)
+                        }
+                        .accessibilityElement(children: .combine)
+                        .accessibilityIdentifier("\(prefix)-summary-total")
+                    }
+                    ForEach(Array(model.rows.prefix(previewCount).enumerated()), id: \.offset) { index, row in
+                    // Proportional bar: width encodes share of the section
+                    // total (or top row when no total applies), name rides
+                    // inside, exact value stays right-aligned text.
+                    let fraction = scale.fraction(for: row, primary: primary)
                     ZStack(alignment: .leading) {
                         GeometryReader { proxy in
                             Capsule(style: .continuous)
                                 .fill(HomeStyle.barFill)
                                 .frame(
-                                    width: max(64, proxy.size.width * fraction),
+                                    width: fraction > 0 ? max(46, proxy.size.width * fraction) : 0,
                                     height: 46
                                 )
                                 .accessibilityHidden(true)
@@ -796,7 +888,7 @@ public struct BreakdownSummaryView: View {
                             Text(row.name)
                                 .lineLimit(1)
                             Spacer(minLength: 8)
-                            if let primary = model.definition.columns.first,
+                            if let primary,
                                let value = row.metrics[primary]
                             {
                                 Text(formatter.string(for: value, as: primary))

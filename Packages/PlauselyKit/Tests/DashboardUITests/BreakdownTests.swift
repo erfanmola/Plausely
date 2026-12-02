@@ -284,3 +284,91 @@ struct BreakdownTests {
         #expect(model.rows.count == 10)
     }
 }
+
+@Suite("breakdown summary total scale")
+struct BreakdownSummaryScaleTests {
+    @Test("complete percentage partition uses exact row sum and proportional fractions")
+    func completePartition() {
+        let rows = [
+            BreakdownRow(name: "Organic Search", metrics: [.visitors: .count(303), .percentage: .decimal(Decimal(string: "59.53")!)]),
+            BreakdownRow(name: "Direct", metrics: [.visitors: .count(199), .percentage: .decimal(Decimal(string: "39.1")!)]),
+            BreakdownRow(name: "Referral", metrics: [.visitors: .count(7), .percentage: .decimal(Decimal(string: "1.38")!)]),
+        ]
+        let scale = BreakdownSummaryScale.compute(rows: rows, primary: .visitors, hasMore: false)
+        #expect(scale.total == 509)
+        #expect(scale.ceiling == 509)
+        let f0 = scale.fraction(for: rows[0], primary: .visitors)
+        let f1 = scale.fraction(for: rows[1], primary: .visitors)
+        let f2 = scale.fraction(for: rows[2], primary: .visitors)
+        #expect(abs(f0 - (303.0 / 509.0)) < 0.0001)
+        #expect(abs(f1 - (199.0 / 509.0)) < 0.0001)
+        #expect(abs(f2 - (7.0 / 509.0)) < 0.0001)
+        #expect(abs((f0 + f1 + f2) - 1.0) < 0.0001)
+    }
+
+    @Test("paginated breakdown derives whole population from server percentages")
+    func paginatedPercentageDenominator() {
+        let rows = [
+            BreakdownRow(name: "/", metrics: [.visitors: .count(450), .percentage: .decimal(Decimal(string: "28.12")!)]),
+            BreakdownRow(name: "/pricing", metrics: [.visitors: .count(376), .percentage: .decimal(Decimal(string: "23.5")!)]),
+            BreakdownRow(name: "/blog", metrics: [.visitors: .count(98), .percentage: .decimal(Decimal(string: "6.12")!)]),
+        ]
+        let scale = BreakdownSummaryScale.compute(rows: rows, primary: .visitors, hasMore: true)
+        #expect(scale.total == 1600)
+        #expect(abs(scale.fraction(for: rows[0], primary: .visitors) - (450.0 / 1600.0)) < 0.0001)
+    }
+
+    @Test("omitted unclassified traffic still recovers whole denominator")
+    func omittedBucket() {
+        let rows = [
+            BreakdownRow(name: "Desktop", metrics: [.visitors: .count(2), .percentage: .decimal(Decimal(string: "66.67")!)]),
+        ]
+        let scale = BreakdownSummaryScale.compute(rows: rows, primary: .visitors, hasMore: false)
+        #expect(scale.total == 3)
+        #expect(abs(scale.fraction(for: rows[0], primary: .visitors) - (2.0 / 3.0)) < 0.0001)
+    }
+
+    @Test("multi-page overlap does not double-count visitors")
+    func overlappingPages() {
+        let rows = [
+            BreakdownRow(name: "/", metrics: [.visitors: .count(10), .percentage: .decimal(100)]),
+            BreakdownRow(name: "/about", metrics: [.visitors: .count(8), .percentage: .decimal(80)]),
+        ]
+        let scale = BreakdownSummaryScale.compute(rows: rows, primary: .visitors, hasMore: false)
+        #expect(scale.total == 10)
+        #expect(scale.fraction(for: rows[0], primary: .visitors) == 1.0)
+        #expect(abs(scale.fraction(for: rows[1], primary: .visitors) - 0.8) < 0.0001)
+    }
+
+    @Test("non-percentage family sums when complete and omits total when paginated")
+    func nonPercentageFamily() {
+        let rows = [
+            BreakdownRow(name: "Signup", metrics: [.visitors: .count(200), .conversionRate: .decimal(Decimal(string: "12.5")!)]),
+            BreakdownRow(name: "Purchase", metrics: [.visitors: .count(50), .conversionRate: .decimal(Decimal(string: "3.12")!)]),
+        ]
+        let complete = BreakdownSummaryScale.compute(rows: rows, primary: .visitors, hasMore: false)
+        #expect(complete.total == 250)
+        #expect(abs(complete.fraction(for: rows[0], primary: .visitors) - 0.8) < 0.0001)
+        #expect(abs(complete.fraction(for: rows[1], primary: .visitors) - 0.2) < 0.0001)
+
+        let truncated = BreakdownSummaryScale.compute(rows: rows, primary: .visitors, hasMore: true)
+        #expect(truncated.total == nil)
+        #expect(truncated.ceiling == 200)
+        #expect(truncated.fraction(for: rows[0], primary: .visitors) == 1.0)
+    }
+
+    @Test("non-count primary metric and empty rows omit total")
+    func nonCountAndEmpty() {
+        let rateRows = [
+            BreakdownRow(name: "A", metrics: [.bounceRate: .count(60)]),
+            BreakdownRow(name: "B", metrics: [.bounceRate: .count(40)]),
+        ]
+        let rateScale = BreakdownSummaryScale.compute(rows: rateRows, primary: .bounceRate, hasMore: false)
+        #expect(rateScale.total == nil)
+        #expect(rateScale.ceiling == 60)
+
+        let empty = BreakdownSummaryScale.compute(rows: [], primary: .visitors, hasMore: false)
+        #expect(empty.total == nil)
+        #expect(empty.ceiling == 0)
+    }
+}
